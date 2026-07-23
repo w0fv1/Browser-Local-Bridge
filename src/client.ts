@@ -17,6 +17,7 @@ export class BrowserLocalBridgeClient extends EventTarget {
   private readonly options: BrowserLocalBridgeOptions
   private readonly adapter: LocalBridgeAdapter
   private readonly localTunnelUrls = new Map<string, string>()
+  private readonly tunnelSockets = new Set<WebSocket>()
   private controlSocket: WebSocket | undefined
   private stateValue: BridgeState = "disconnected"
 
@@ -72,6 +73,13 @@ export class BrowserLocalBridgeClient extends EventTarget {
     const socket = this.controlSocket
     this.controlSocket = undefined
     socket?.close(1000, "client disconnect")
+    this.tunnelSockets.forEach(tunnelSocket => {
+      if (tunnelSocket.readyState === WebSocket.CONNECTING || tunnelSocket.readyState === WebSocket.OPEN) {
+        tunnelSocket.close(1000, "client disconnect")
+      }
+    })
+    this.tunnelSockets.clear()
+    this.localTunnelUrls.clear()
     this.setState("disconnected")
   }
 
@@ -149,6 +157,8 @@ export class BrowserLocalBridgeClient extends EventTarget {
     this.localTunnelUrls.delete(message.tunnelId)
     const local = new WebSocket(localUrl)
     const provider = new WebSocket(message.providerUrl)
+    this.tunnelSockets.add(local)
+    this.tunnelSockets.add(provider)
     local.binaryType = "arraybuffer"
     provider.binaryType = "arraybuffer"
     const localQueue: Array<string | ArrayBuffer | Blob> = []
@@ -189,8 +199,18 @@ export class BrowserLocalBridgeClient extends EventTarget {
       providerQueue.splice(0).forEach(value => provider.send(value))
       providerQueueBytes = 0
     })
-    local.addEventListener("close", () => provider.close())
-    provider.addEventListener("close", () => local.close())
+    local.addEventListener("close", () => {
+      this.tunnelSockets.delete(local)
+      if (provider.readyState === WebSocket.CONNECTING || provider.readyState === WebSocket.OPEN) {
+        provider.close()
+      }
+    })
+    provider.addEventListener("close", () => {
+      this.tunnelSockets.delete(provider)
+      if (local.readyState === WebSocket.CONNECTING || local.readyState === WebSocket.OPEN) {
+        local.close()
+      }
+    })
   }
 
   private resolveLocalUrl(path: string): URL {
