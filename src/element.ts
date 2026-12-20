@@ -1,5 +1,5 @@
 import { BitBrowserAdapter, TransparentAdapter } from "./adapter"
-import { BrowserLocalBridgeClient, type BridgeState } from "./client"
+import { BrowserLocalBridgeClient, BridgeConnectionError, bridgeDiagnostic, type BridgeState } from "./client"
 
 export class W0fv1BrowserLocalBridgeElement extends HTMLElement {
   private client: BrowserLocalBridgeClient | undefined
@@ -34,6 +34,9 @@ export class W0fv1BrowserLocalBridgeElement extends HTMLElement {
   async connect(): Promise<void> {
     if (this.client?.state === "connected") {
       return
+    }
+    if (this.client?.state === "connecting") {
+      return this.client.connect()
     }
     let adapter = new TransparentAdapter()
     if (this.getAttribute("adapter") === "bitbrowser") {
@@ -70,16 +73,14 @@ export class W0fv1BrowserLocalBridgeElement extends HTMLElement {
     try {
       await this.connect()
     } catch (error) {
-      console.error("Local bridge connection failed", error)
-      this.status.textContent = String(error)
-      if (error instanceof Error) {
-        this.status.textContent = error.message
-      }
+      console.error("Local bridge connection failed", bridgeDiagnostic(error, this.getAttribute("bridge-token") ?? ""))
+      this.status.textContent = error instanceof BridgeConnectionError ? error.message : "本地浏览器桥接连接失败，请检查配置后重试"
     }
   }
 
   private renderState(state: BridgeState): void {
     const connected = state === "connected"
+    this.button.disabled = state === "connecting"
     this.button.textContent = "建立连接"
     if (connected) {
       this.button.textContent = "断开连接"
@@ -98,7 +99,7 @@ export class W0fv1BrowserLocalBridgeElement extends HTMLElement {
   private requiredAttribute(name: string): string {
     const value = this.getAttribute(name)
     if (value === null || value.trim().length === 0) {
-      throw new Error(`缺少 ${name}`)
+      throw new BridgeConnectionError(`缺少 ${name}`)
     }
     return value
   }
