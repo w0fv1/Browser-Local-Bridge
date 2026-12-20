@@ -70,6 +70,7 @@ export class W0fv1BrowserLocalBridgeElement extends HTMLElement {
     try {
       await this.connect()
     } catch (error) {
+      console.error("Local bridge connection failed", error)
       this.status.textContent = String(error)
       if (error instanceof Error) {
         this.status.textContent = error.message

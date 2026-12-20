@@ -119,6 +119,7 @@ export class BrowserLocalBridgeClient extends EventTarget {
         bodyBase64: encodeBase64(body),
       }
     } catch (error) {
+      console.error("Local bridge HTTP request failed", error)
       let messageText = String(error)
       if (error instanceof Error) {
         messageText = error.message
