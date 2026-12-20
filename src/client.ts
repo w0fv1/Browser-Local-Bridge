@@ -13,12 +13,40 @@ export interface BrowserLocalBridgeOptions {
 
 export type BridgeState = "disconnected" | "connecting" | "connected"
 
+export class BridgeConnectionError extends Error {}
+
+export function bridgeDiagnostic(error: unknown, token: string): string {
+  function describe(value: unknown, depth: number): string {
+    if (depth === 0) return "[additional error causes]"
+    if (value instanceof Error) {
+      const position = value instanceof SyntaxError ? value.message.match(/at position \d+(?: \(line \d+ column \d+\))?/) : undefined
+      const message = value instanceof SyntaxError ? ["Invalid JSON", position?.[0]].filter(Boolean).join(" ") : value.message
+      const frames = value.stack?.split("\n").filter(line => /^\s*at\s/.test(line)).join("\n") ?? ""
+      return [`${value.name}: ${message}`, frames,
+        value.cause == null ? "" : "Caused by: " + describe(value.cause, depth - 1)].filter(Boolean).join("\n")
+    }
+    if (value instanceof Event) {
+      return typeof CloseEvent !== "undefined" && value instanceof CloseEvent
+        ? `${value.type} (code ${value.code})` : value.type
+    }
+    return typeof value === "string" ? value : "Unknown bridge error"
+  }
+  let diagnostic = describe(error, 8)
+  if (token) {
+    for (const value of [token, encodeURIComponent(token)]) {
+      diagnostic = diagnostic.replaceAll(value, "[REDACTED]")
+    }
+  }
+  return diagnostic.replace(/([?&][^=\s&#]+)=([^&\s#]+)/g, "$1=[REDACTED]")
+}
+
 export class BrowserLocalBridgeClient extends EventTarget {
   private readonly options: BrowserLocalBridgeOptions
   private readonly adapter: LocalBridgeAdapter
   private readonly localTunnelUrls = new Map<string, string>()
   private readonly tunnelSockets = new Set<WebSocket>()
   private controlSocket: WebSocket | undefined
+  private connectionPromise: Promise<void> | undefined
   private stateValue: BridgeState = "disconnected"
 
   constructor(options: BrowserLocalBridgeOptions) {
@@ -37,41 +65,61 @@ export class BrowserLocalBridgeClient extends EventTarget {
 
   connect(): Promise<void> {
     if (this.controlSocket !== undefined) {
-      return Promise.resolve()
+      return this.connectionPromise ?? Promise.resolve()
     }
     this.setState("connecting")
-    const url = new URL(this.options.controlUrl, window.location.href)
-    url.protocol = "ws:"
-    if (window.location.protocol === "https:") {
-      url.protocol = "wss:"
+    let socket: WebSocket
+    try {
+      const url = new URL(this.options.controlUrl, window.location.href)
+      url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:"
+      url.searchParams.set("bridgeId", this.options.bridgeId)
+      url.searchParams.set("token", this.options.bridgeToken)
+      socket = new WebSocket(url)
+    } catch (cause) {
+      this.setState("disconnected")
+      return Promise.reject(new BridgeConnectionError("无法建立本地浏览器桥接控制通道", { cause }))
     }
-    url.searchParams.set("bridgeId", this.options.bridgeId)
-    url.searchParams.set("token", this.options.bridgeToken)
-    const socket = new WebSocket(url)
     this.controlSocket = socket
-    return new Promise((resolve, reject) => {
+    let opened = false
+    this.connectionPromise = new Promise((resolve, reject) => {
       socket.addEventListener("open", () => {
+        if (this.controlSocket !== socket) return
+        opened = true
+        this.connectionPromise = undefined
         this.setState("connected")
         resolve()
       }, { once: true })
-      socket.addEventListener("error", () => {
-        reject(new Error("无法建立本地浏览器桥接控制通道"))
+      socket.addEventListener("error", event => {
+        const failure = new BridgeConnectionError("无法建立本地浏览器桥接控制通道", { cause: event })
+        if (!opened) {
+          reject(failure)
+          if (this.controlSocket === socket) this.disconnect()
+        } else {
+          console.error("Local bridge connection failed", bridgeDiagnostic(failure, this.options.bridgeToken))
+        }
       }, { once: true })
       socket.addEventListener("message", event => {
-        void this.handleMessage(String(event.data))
+        void this.handleMessage(String(event.data)).catch(error =>
+          console.error("Local bridge control message failed", bridgeDiagnostic(error, this.options.bridgeToken)))
       })
-      socket.addEventListener("close", () => {
+      socket.addEventListener("close", event => {
         if (this.controlSocket === socket) {
           this.controlSocket = undefined
+          this.connectionPromise = undefined
           this.setState("disconnected")
+        }
+        if (!opened) {
+          reject(new BridgeConnectionError("本地浏览器桥接在建立连接前关闭，请重试", { cause: event }))
         }
       })
     })
+    return this.connectionPromise
   }
 
   disconnect(): void {
     const socket = this.controlSocket
     this.controlSocket = undefined
+    this.connectionPromise = undefined
     socket?.close(1000, "client disconnect")
     this.tunnelSockets.forEach(tunnelSocket => {
       if (tunnelSocket.readyState === WebSocket.CONNECTING || tunnelSocket.readyState === WebSocket.OPEN) {
@@ -119,17 +167,13 @@ export class BrowserLocalBridgeClient extends EventTarget {
         bodyBase64: encodeBase64(body),
       }
     } catch (error) {
-      console.error("Local bridge HTTP request failed", error)
-      let messageText = String(error)
-      if (error instanceof Error) {
-        messageText = error.message
-      }
+      console.error("Local bridge HTTP request failed", bridgeDiagnostic(error, this.options.bridgeToken))
       responseMessage = {
         type: "http.response",
         requestId: message.requestId,
         status: 502,
         headers: { "content-type": ["application/json"] },
-        bodyBase64: encodeBase64(new TextEncoder().encode(JSON.stringify({ message: messageText }))),
+        bodyBase64: encodeBase64(new TextEncoder().encode(JSON.stringify({ message: "本地请求失败，请检查本地浏览器桥接服务" }))),
       }
     }
     this.controlSocket?.send(JSON.stringify(responseMessage))
